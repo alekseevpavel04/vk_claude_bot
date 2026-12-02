@@ -1,8 +1,8 @@
 """Проверка конфигурации перед запуском бота.
 
 Ничего никому не пишет: только читающие вызовы VK API и один короткий вопрос
-Claude. Секреты не печатает — только формат и длину, чтобы можно было безопасно
-показать вывод.
+активному агенту (Antigravity или Claude). Секреты не печатает — только формат
+и длину, чтобы можно было безопасно показать вывод.
 
 Запуск:  python -m scripts.check_setup      (из корня проекта)
 """
@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import aiohttp  # noqa: E402
 
+from bot import runner  # noqa: E402
 from bot.config import ConfigError, load_config  # noqa: E402
 from bot.http import make_session  # noqa: E402
 from bot.vk import VkClient, VkError  # noqa: E402
@@ -177,12 +178,70 @@ def check_claude_cli() -> bool:
     return True
 
 
-async def check_claude_turn(config) -> None:
-    from bot import claude_runner
+def check_agy_cli() -> bool:
+    from bot import agy_runner
 
+    try:
+        binary = agy_runner.find_agy()
+    except RuntimeError as exc:
+        report(FAIL, "Antigravity CLI", str(exc))
+        return False
+    try:
+        version = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True, timeout=30, check=True
+        ).stdout.strip()
+    except (subprocess.SubprocessError, OSError) as exc:
+        report(FAIL, "Antigravity CLI", f"не запускается: {exc}")
+        return False
+    report(OK, "Antigravity CLI", version or binary)
+    return True
+
+
+async def check_agy_auth_and_turn(config) -> None:
+    try:
+        limits = await runner.probe_rate_limits(
+            cwd=config.workspace,
+            model=config.active_model,
+            backend=runner.BACKEND_ANTIGRAVITY,
+        )
+        summary = runner.describe_limits(limits, backend=runner.BACKEND_ANTIGRAVITY).replace("\n", " | ")
+        report(OK, "Квоты Antigravity", summary[:140])
+    except Exception as exc:  # noqa: BLE001
+        report(FAIL, "Авторизация Antigravity", str(exc))
+        return
+
+    print(f"       (пробный вопрос Antigravity, модель {config.active_model}, это займёт несколько секунд…)")
+    try:
+        result = await runner.run_turn(
+            backend=runner.BACKEND_ANTIGRAVITY,
+            prompt="Ответь ровно одним словом: готов",
+            cwd=config.workspace,
+            resume=None,
+            model=config.active_model,
+            max_turns=1,
+        )
+    except Exception as exc:  # noqa: BLE001
+        report(FAIL, "Ответ Antigravity", str(exc))
+        return
+
+    if result.session_id:
+        with contextlib.suppress(Exception):
+            await runner.forget_sessions(
+                config.workspace, [result.session_id], backend=runner.BACKEND_ANTIGRAVITY
+            )
+
+    answer = result.text.replace("\n", " ")[:80]
+    if result.is_error:
+        report(FAIL, "Ответ Antigravity", answer)
+    else:
+        report(OK, "Ответ Antigravity", f"«{answer}»")
+
+
+async def check_claude_turn(config) -> None:
     print("       (пробный вопрос Claude, это займёт несколько секунд…)")
     try:
-        result = await claude_runner.run_turn(
+        result = await runner.run_turn(
+            backend=runner.BACKEND_CLAUDE,
             prompt="Ответь ровно одним словом: готов",
             cwd=config.workspace,
             resume=None,
@@ -196,7 +255,9 @@ async def check_claude_turn(config) -> None:
     # Проверка не должна оставлять после себя транскрипт разговора из одной фразы.
     if result.session_id:
         with contextlib.suppress(Exception):
-            await claude_runner.forget_sessions(config.workspace, [result.session_id])
+            await runner.forget_sessions(
+                config.workspace, [result.session_id], backend=runner.BACKEND_CLAUDE
+            )
 
     answer = result.text.replace("\n", " ")[:80]
     if result.is_error:
@@ -216,18 +277,20 @@ async def main() -> int:
 
     report(OK, "VK_TOKEN", describe_secret(config.vk_token))
     report(OK, "VK_GROUP_ID", str(config.vk_group_id))
+    report(OK, "AGENT_BACKEND", f"{config.agent_backend} (модель: {config.active_model or 'по умолчанию'})")
 
-    claude_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-    if claude_token:
-        report(OK, "CLAUDE_CODE_OAUTH_TOKEN", describe_secret(claude_token))
-    elif config.claude_token_is_placeholder:
-        report(
-            WARN,
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "в .env остались иксы из шаблона — игнорирую. Настоящий: `claude setup-token`",
-        )
-    else:
-        report(WARN, "CLAUDE_CODE_OAUTH_TOKEN", "не задан — авторизация возьмётся из ~/.claude")
+    if config.agent_backend == runner.BACKEND_CLAUDE:
+        claude_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+        if claude_token:
+            report(OK, "CLAUDE_CODE_OAUTH_TOKEN", describe_secret(claude_token))
+        elif config.claude_token_is_placeholder:
+            report(
+                WARN,
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "в .env остались иксы из шаблона — игнорирую. Настоящий: `claude setup-token`",
+            )
+        else:
+            report(WARN, "CLAUDE_CODE_OAUTH_TOKEN", "не задан — авторизация возьмётся из ~/.claude")
 
     report(OK, "Рабочая папка", str(config.workspace))
     print()
@@ -238,8 +301,12 @@ async def main() -> int:
     await check_browser()
     print()
 
-    if check_claude_cli():
-        await check_claude_turn(config)
+    if config.agent_backend == runner.BACKEND_ANTIGRAVITY:
+        if check_agy_cli():
+            await check_agy_auth_and_turn(config)
+    else:
+        if check_claude_cli():
+            await check_claude_turn(config)
 
     print()
     if failures:

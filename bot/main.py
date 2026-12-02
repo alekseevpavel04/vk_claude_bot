@@ -1,4 +1,4 @@
-"""Точка входа: слушает Long Poll ВК и гоняет сообщения через Claude."""
+"""Точка входа: слушает Long Poll ВК и гоняет сообщения через выбранного агента."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from typing import Any
 
 import aiohttp
 
-from . import agent_tools, claude_runner, formatting
+from . import agent_tools, formatting, runner
 from .config import MESSAGE_LIMIT, Config, ConfigError, load_config
 from .http import make_session
 from .media import MediaStore, MessagePart
@@ -56,8 +56,8 @@ HELP_TEXT = """\
   записью последнего ответа, чтобы потом починить
 /help — это сообщение
 
-Предупрежу сам, когда расход подойдёт к лимиту. Раньше этого Claude процент не
-сообщает, так что до 90% в /limits будет только время до обновления.\
+Предупрежу сам, когда расход подойдёт к лимиту. Посмотреть остаток и время
+обновления квоты можно командой /limits.\
 """
 
 # Сколько секунд действует подтверждение /stop.
@@ -238,17 +238,28 @@ class PeerWorker:
             log.warning("Вложения от %s не скачались за %s с", self.peer_id, MEDIA_TIMEOUT)
             await self._say(self.peer_id, "Не смог скачать вложения — ВК не отдаёт файлы.")
             return
-        prompt = _build_prompt(messages)
+        backend = bot.config.agent_backend
+        read_tool = "read_file" if backend == runner.BACKEND_ANTIGRAVITY else "Read"
+        prompt = _build_prompt(messages, read_tool=read_tool)
         files = _attached_files(messages)
 
         stored = bot.sessions.get(self.peer_id)
-        if stored is not None and stored.age_hours() > bot.config.session_ttl_hours:
+        if stored is not None and stored.backend != backend:
+            log.info(
+                "Смена бэкенда для %s (%s -> %s) — начинаю новый разговор",
+                self.peer_id,
+                stored.backend,
+                backend,
+            )
+            bot.sessions.reset(self.peer_id)
+            stored = None
+        elif stored is not None and stored.age_hours() > bot.config.session_ttl_hours:
             log.info(
                 "Разговор с %s не обновлялся %.0f ч — начинаю с чистого листа",
                 self.peer_id,
                 stored.age_hours(),
             )
-            await claude_runner.forget_sessions(bot.config.workspace, [stored.session_id])
+            await runner.forget_sessions(bot.config.workspace, [stored.session_id], backend=backend)
             bot.sessions.reset(self.peer_id)
             stored = None
 
@@ -268,11 +279,12 @@ class PeerWorker:
 
         try:
             result = await asyncio.wait_for(
-                claude_runner.run_turn(
+                runner.run_turn(
+                    backend=backend,
                     prompt=prompt,
                     cwd=bot.config.workspace,
                     resume=stored.session_id if stored else None,
-                    model=bot.config.claude_model,
+                    model=bot.config.active_model,
                     max_turns=bot.config.max_turns,
                     on_tool=progress.report if bot.config.show_tool_progress else None,
                     tools_context=tools_context,
@@ -294,7 +306,7 @@ class PeerWorker:
             return
 
         if result.session_id:
-            bot.sessions.remember(self.peer_id, result.session_id)
+            bot.sessions.remember(self.peer_id, result.session_id, backend=backend)
         alerts = bot.remember_limits(result.rate_limits)
 
         trace.steps = list(result.steps)
@@ -305,7 +317,7 @@ class PeerWorker:
             errors += retry.tool_errors
             result = retry
             if result.session_id:
-                bot.sessions.remember(self.peer_id, result.session_id)
+                bot.sessions.remember(self.peer_id, result.session_id, backend=backend)
             alerts += bot.remember_limits(result.rate_limits)
 
         trace.answer = result.text
@@ -326,16 +338,16 @@ class PeerWorker:
 
     async def _insist_on_files(
         self,
-        result: claude_runner.TurnResult,
+        result: runner.TurnResult,
         tools_context: agent_tools.ToolContext,
         progress: "_ProgressReporter",
-    ) -> claude_runner.TurnResult | None:
+    ) -> runner.TurnResult | None:
         """Второй заход, если агент ответил, не открыв часть присланных файлов.
 
         Ответ по одной фотографии из четырёх ничем не отличается от обычного:
         он связный, уверенный и по существу — заметить подмену может только
         человек, который знает, что было на остальных трёх. Поэтому проверяет
-        не промпт, а код: `run_turn` считает вызовы Read по присланным путям, и
+        не промпт, а код: `run_turn` считает вызовы чтения по присланным путям, и
         если что-то осталось неоткрытым, ход переигрывается один раз. Один, а
         не до победного: упрямый отказ смотреть файл не должен жечь лимиты.
         """
@@ -343,6 +355,8 @@ class PeerWorker:
         if not result.unread_files or result.is_error or not result.session_id:
             return None
 
+        backend = bot.config.agent_backend
+        read_tool = "read_file" if backend == runner.BACKEND_ANTIGRAVITY else "Read"
         names = ", ".join(path.name for path in result.unread_files)
         log.warning("Прошу агента досмотреть файлы для %s: %s", self.peer_id, names)
         await progress.report("🔁 Досматриваю остальные файлы")
@@ -351,17 +365,18 @@ class PeerWorker:
         prompt = (
             "Стоп. Ты ответил, не открыв присланные файлы — вот они:\n"
             f"{paths}\n"
-            "Открой инструментом Read каждый, отдельным вызовом, и ответь на исходный "
+            f"Открой инструментом {read_tool} каждый, отдельным вызовом, и ответь на исходный "
             "вопрос заново, целиком, с учётом всего, что на них. Про саму заминку "
             "человеку не рассказывай: он её не видел, ему нужен ответ."
         )
         try:
             retry = await asyncio.wait_for(
-                claude_runner.run_turn(
+                runner.run_turn(
+                    backend=backend,
                     prompt=prompt,
                     cwd=bot.config.workspace,
                     resume=result.session_id,
-                    model=bot.config.claude_model,
+                    model=bot.config.active_model,
                     max_turns=bot.config.max_turns,
                     on_tool=progress.report if bot.config.show_tool_progress else None,
                     tools_context=tools_context,
@@ -573,7 +588,9 @@ class Bot:
             return []
         self._limits = limits
         self._limits_at = time.monotonic()
-        alerts, self._limit_marks = claude_runner.threshold_alerts(self._limit_marks, limits)
+        alerts, self._limit_marks = runner.threshold_alerts(
+            self._limit_marks, limits, backend=self.config.agent_backend
+        )
         return alerts
 
     # --- отправка --------------------------------------------------------
@@ -743,7 +760,9 @@ class Bot:
                 # Забыть разговор и оставить его транскрипт на диске — верный
                 # способ незаметно засорить сервер.
                 self._spawn(
-                    claude_runner.forget_sessions(self.config.workspace, [stored.session_id])
+                    runner.forget_sessions(
+                        self.config.workspace, [stored.session_id], backend=stored.backend
+                    )
                 )
             await self.reply(
                 peer_id,
@@ -812,7 +831,9 @@ class Bot:
         forgotten = len(self.sessions.clear_all())
         # None — снести вообще все транскрипты в рабочей папке, включая те,
         # про которые state.json уже не помнит.
-        transcripts = await claude_runner.forget_sessions(self.config.workspace, None)
+        transcripts = await runner.forget_sessions(
+            self.config.workspace, None, backend=self.config.agent_backend
+        )
         files = await asyncio.to_thread(self.media.purge_all)
 
         await self.reply(
@@ -825,14 +846,15 @@ class Bot:
 
     async def _limits_report(self, peer_id: int) -> None:
         fresh = self._limits and time.monotonic() - self._limits_at < 120
+        backend = self.config.agent_backend
 
         if not fresh and any(worker.busy for worker in self._workers.values()):
-            # Узнать лимиты можно только запросом к Claude, а это второй процесс
-            # рядом с работающим. На сервере с гигабайтом памяти это верный OOM.
+            # Узнать лимиты можно только запуском подпроцесса агента, а второй
+            # процесс рядом с работающим на сервере с гигабайтом памяти — риск OOM.
             if self._limits:
                 await self.reply(
                     peer_id,
-                    claude_runner.describe_limits(self._limits)
+                    runner.describe_limits(self._limits, backend=backend)
                     + "\n\nЭто данные с прошлого ответа — сейчас я занят вопросом.",
                 )
             else:
@@ -843,15 +865,15 @@ class Bot:
             with contextlib.suppress(Exception):
                 await self.vk.set_activity(peer_id)
             try:
-                limits = await claude_runner.probe_rate_limits(
-                    cwd=self.config.workspace, model=self.config.claude_model
+                limits = await runner.probe_rate_limits(
+                    cwd=self.config.workspace, model=self.config.active_model, backend=backend
                 )
             except Exception as exc:  # noqa: BLE001
                 await self.reply(peer_id, f"Не смог узнать лимиты: {exc}")
                 return
             self.remember_limits(limits)
 
-        await self.reply(peer_id, claude_runner.describe_limits(self._limits))
+        await self.reply(peer_id, runner.describe_limits(self._limits, backend=backend))
 
     def _status(self, peer_id: int) -> str:
         worker = self._workers.get(peer_id)
@@ -896,11 +918,11 @@ def _attached_files(messages: list[list[MessagePart]]) -> list[Path]:
     ]
 
 
-def _build_prompt(messages: list[list[MessagePart]]) -> str:
+def _build_prompt(messages: list[list[MessagePart]], *, read_tool: str = "Read") -> str:
     """Один вопрос из всех собранных сообщений.
 
     Сообщений может быть несколько: переслав что-то с телефона, человек тут же
-    дописывает комментарий, и ВК шлёт это отдельными сообщениями. Для Claude это
+    дописывает комментарий, и ВК шлёт это отдельными сообщениями. Для агента это
     один вопрос, поэтому свой текст всех сообщений идёт подряд, а пересланное и
     записи со стены — блоками под ним.
     """
@@ -930,14 +952,14 @@ def _build_prompt(messages: list[list[MessagePart]]) -> str:
     if files:
         # Число прописью в самом сообщении, а не просто список путей. Список
         # модель просматривает и берёт из него первый файл; счётчик, с которым
-        # можно сверить число сделанных Read, она отрабатывает. Это ровно та
+        # можно сверить число сделанных чтений, она отрабатывает. Это ровно та
         # ошибка, на которую жаловался человек: четыре фото приложено, ответ по
         # первому.
         if len(files) == 1:
-            head = "Приложенный файл (прочитай его инструментом Read):"
+            head = f"Приложенный файл (прочитай его инструментом {read_tool}):"
         else:
             head = (
-                f"Приложено файлов: {len(files)}. Прочитай инструментом Read КАЖДЫЙ — "
+                f"Приложено файлов: {len(files)}. Прочитай инструментом {read_tool} КАЖДЫЙ — "
                 f"отдельным вызовом на каждый, все {len(files)} — и только потом отвечай. "
                 "Ответ по части файлов неверен, даже если по ним всё понятно."
             )
@@ -959,8 +981,10 @@ async def run() -> None:
         return
 
     log.info(
-        "Запуск: группа %s, разрешено пользователей: %s, рабочая папка %s",
+        "Запуск: группа %s, бэкенд %s (%s), разрешено пользователей: %s, рабочая папка %s",
         config.vk_group_id,
+        config.agent_backend,
+        config.active_model or "по умолчанию",
         len(config.allowed_user_ids),
         config.workspace,
     )
@@ -1009,16 +1033,18 @@ async def run() -> None:
 
 async def _prune_sessions(bot: Bot) -> None:
     """Выбрасывает разговоры, в которых давно молчат, вместе с транскриптами."""
+    backend = bot.config.agent_backend
     stale = bot.sessions.prune(bot.config.session_ttl_hours)
     if stale:
-        await claude_runner.forget_sessions(bot.config.workspace, stale)
+        await runner.forget_sessions(bot.config.workspace, stale, backend=backend)
     # Плюс всё, что осталось на диске само по себе: транскрипты от /new,
     # от проверок настройки и от прежних запусков бота. Активные разговоры
     # передаём отдельно — их не трогаем, каким бы ни был возраст файла.
-    await claude_runner.forget_stale_sessions(
+    await runner.forget_stale_sessions(
         bot.config.workspace,
         bot.config.session_ttl_hours,
-        keep=set(bot.sessions.session_ids()),
+        keep=set(bot.sessions.session_ids(backend=backend)),
+        backend=backend,
     )
 
 

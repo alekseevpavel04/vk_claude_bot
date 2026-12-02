@@ -9,11 +9,14 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from .runner import BACKEND_ANTIGRAVITY, BACKEND_CLAUDE, VALID_BACKENDS
+
 log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 
 VK_API_VERSION = "5.199"
+DEFAULT_AGY_MODEL = "gemini-4-neon-high"
 # Long Poll держит соединение до wait секунд. Больше 25 брать не стоит:
 # часть промежуточных прокси рвёт соединение на 30 секундах.
 LONGPOLL_WAIT = 25
@@ -30,6 +33,8 @@ class Config:
     vk_token: str
     vk_group_id: int
     allowed_user_ids: frozenset[int]
+    agent_backend: str
+    agy_model: str
     claude_model: str | None
     workspace: Path
     media_dir: Path
@@ -57,6 +62,10 @@ class Config:
     show_tool_progress: bool
     # Значение из .env осталось шаблонным (иксы из .env.example).
     claude_token_is_placeholder: bool
+
+    @property
+    def active_model(self) -> str | None:
+        return self.agy_model if self.agent_backend == BACKEND_ANTIGRAVITY else self.claude_model
 
 
 def is_placeholder(value: str) -> bool:
@@ -125,24 +134,36 @@ def _user_ids(raw: str) -> frozenset[int]:
     return frozenset(ids)
 
 
-def _claude_token_is_placeholder() -> bool:
+def _claude_token_is_placeholder(backend: str) -> bool:
     """Шаблонный токен хуже отсутствующего: он перебьёт рабочую авторизацию
     из ~/.claude и даст невнятную ошибку аутентификации. Убираем его из
     окружения, чтобы SDK взял настоящие креды, если они есть."""
     token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
     if token and is_placeholder(token):
-        log.warning(
-            "CLAUDE_CODE_OAUTH_TOKEN в .env остался шаблонным — игнорирую его. "
-            "Получи настоящий командой `claude setup-token`."
-        )
+        if backend == BACKEND_CLAUDE:
+            log.warning(
+                "CLAUDE_CODE_OAUTH_TOKEN в .env остался шаблонным — игнорирую его. "
+                "Получи настоящий командой `claude setup-token`."
+            )
         os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
         return True
     return False
 
 
+def _backend() -> str:
+    raw = os.environ.get("AGENT_BACKEND", "").strip().lower()
+    if not raw:
+        return BACKEND_ANTIGRAVITY
+    if raw not in VALID_BACKENDS:
+        allowed = ", ".join(sorted(VALID_BACKENDS))
+        raise ConfigError(f"AGENT_BACKEND должен быть одним из ({allowed}), получено: {raw!r}")
+    return raw
+
+
 def load_config() -> Config:
     load_dotenv(ROOT / ".env")
-    token_is_placeholder = _claude_token_is_placeholder()
+    backend = _backend()
+    token_is_placeholder = _claude_token_is_placeholder(backend)
 
     workspace = ROOT / "workspace"
     media_dir = workspace / "media"
@@ -158,6 +179,8 @@ def load_config() -> Config:
         vk_token=_require("VK_TOKEN"),
         vk_group_id=group_id,
         allowed_user_ids=_user_ids(_require("ALLOWED_USER_IDS")),
+        agent_backend=backend,
+        agy_model=os.environ.get("AGY_MODEL", "").strip() or DEFAULT_AGY_MODEL,
         claude_model=os.environ.get("CLAUDE_MODEL", "").strip() or None,
         workspace=workspace,
         media_dir=media_dir,

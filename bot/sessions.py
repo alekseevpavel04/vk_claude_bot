@@ -1,8 +1,8 @@
-"""Хранилище id сессий Claude — по одной на собеседника.
+"""Хранилище id сессий агента — по одной на собеседника.
 
-Сам транскрипт диалога пишет SDK (в ~/.claude/projects/...); здесь лежит только
-привязка «peer_id ВК -> session_id Claude», чтобы контекст переживал рестарт
-сервиса.
+Сам транскрипт диалога пишет выбранный бэкенд (Claude SDK или Antigravity CLI);
+здесь лежит привязка «peer_id ВК -> (session_id, backend)», чтобы контекст
+переживал рестарт сервиса и сессии разных бэкендов не смешивались.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ class SessionInfo:
     session_id: str
     updated_at: str
     turns: int = 0
+    backend: str = "claude"
 
     def age_hours(self) -> float:
         """Сколько часов прошло с последнего хода. inf, если время не разобрать."""
@@ -54,6 +55,7 @@ class SessionStore:
                     session_id=item["session_id"],
                     updated_at=item.get("updated_at", ""),
                     turns=int(item.get("turns", 0)),
+                    backend=str(item.get("backend") or "claude"),
                 )
 
     def _save(self) -> None:
@@ -62,6 +64,7 @@ class SessionStore:
                 "session_id": info.session_id,
                 "updated_at": info.updated_at,
                 "turns": info.turns,
+                "backend": info.backend,
             }
             for peer, info in self._data.items()
         }
@@ -74,14 +77,16 @@ class SessionStore:
     def get(self, peer_id: int) -> SessionInfo | None:
         return self._data.get(str(peer_id))
 
-    def remember(self, peer_id: int, session_id: str) -> None:
+    def remember(self, peer_id: int, session_id: str, backend: str = "claude") -> None:
         key = str(peer_id)
         previous = self._data.get(key)
-        turns = previous.turns + 1 if previous and previous.session_id == session_id else 1
+        same = previous is not None and previous.session_id == session_id and previous.backend == backend
+        turns = previous.turns + 1 if same else 1
         self._data[key] = SessionInfo(
             session_id=session_id,
             updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             turns=turns,
+            backend=backend,
         )
         self._save()
 
@@ -91,8 +96,12 @@ class SessionStore:
             self._save()
         return removed
 
-    def session_ids(self) -> list[str]:
-        return [info.session_id for info in self._data.values()]
+    def session_ids(self, backend: str | None = None) -> list[str]:
+        return [
+            info.session_id
+            for info in self._data.values()
+            if backend is None or info.backend == backend
+        ]
 
     def clear_all(self) -> list[str]:
         """Забывает все разговоры. Возвращает id забытых сессий."""
