@@ -1,0 +1,58 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"node\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/session_start.mjs\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"node\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard.mjs\" || exit 2",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"node\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/prompt_log.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./**/*.pem)",
+      "Read(./**/*.key)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(git commit --no-verify:*)",
+      "Bash(git config core.hooksPath:*)",
+      "Edit(./.claude/settings.json)",
+      "Edit(./.claude/settings.local.json)",
+      "Edit(./.claude/guard.json)",
+      "Edit(./.claude/hooks/**)",
+      "Edit(./.agents/hooks.json)",
+      "Edit(./.agents/agents/**)",
+      "Edit(./.agents/harness.json)"
+    ]
+  },
+  "autoMemoryEnabled": false
+}

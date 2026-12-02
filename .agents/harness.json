@@ -1,0 +1,11 @@
+{
+  "workers": [],
+  "start_files": [
+    "STATE.md"
+  ],
+  "log_per_day": 3000,
+  "expect_agy_settings": {
+    "enableTerminalSandbox": false,
+    "showFeedbackSurvey": false
+  }
+}
