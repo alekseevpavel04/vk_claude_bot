@@ -9,11 +9,13 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from .runner import BACKEND_ANTIGRAVITY, BACKEND_CLAUDE, VALID_BACKENDS
-
 log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
+
+BACKEND_ANTIGRAVITY = "antigravity"
+BACKEND_CLAUDE = "claude"
+VALID_BACKENDS = frozenset({BACKEND_ANTIGRAVITY, BACKEND_CLAUDE})
 
 VK_API_VERSION = "5.199"
 DEFAULT_AGY_MODEL = "gemini-4-neon-high"

@@ -21,8 +21,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# При вызове скрипта напрямую добавляем корень проекта в sys.path.
-_ROOT = Path(__file__).resolve().parent.parent
+# При запуске файла напрямую Python кладет папку `bot/` в sys.path[0], из-за чего
+# `bot/http.py` перекрывает стандартный модуль `http`. Убираем папку скрипта и
+# оставляем корень проекта.
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_ROOT = _SCRIPT_DIR.parent
+sys.path = [p for p in sys.path if Path(p or ".").resolve() != _SCRIPT_DIR]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 

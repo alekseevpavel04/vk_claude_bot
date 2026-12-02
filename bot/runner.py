@@ -13,10 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import agent_tools
-
-BACKEND_ANTIGRAVITY = "antigravity"
-BACKEND_CLAUDE = "claude"
-VALID_BACKENDS = frozenset({BACKEND_ANTIGRAVITY, BACKEND_CLAUDE})
+from .config import BACKEND_ANTIGRAVITY, BACKEND_CLAUDE, VALID_BACKENDS
 
 
 @dataclass

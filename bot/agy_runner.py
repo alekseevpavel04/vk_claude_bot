@@ -821,7 +821,7 @@ async def forget_sessions(cwd: Path, session_ids: list[str] | None = None) -> in
         ids = [cid for cid in session_ids if cid]
     if not ids:
         return 0
-    rc, _out, err = await _run_agy_cmd(cwd, ["conversations", "clean", *ids, "--yes"])
+    rc, _out, err = await _run_agy_cmd(cwd, ["conversations", "clean", "--yes", *ids])
     if rc != 0:
         log.warning("Не удалось удалить разговоры Antigravity %s: %s", ids, err.strip()[:200])
         return 0
