@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"node\" .claude/hooks/agy_adapter.mjs pre",
+            "command": "\"node\" ../.claude/hooks/agy_adapter.mjs pre",
             "timeout": 30
           }
         ]
@@ -17,7 +17,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "\"node\" .claude/hooks/agy_adapter.mjs start",
+        "command": "\"node\" ../.claude/hooks/agy_adapter.mjs start",
         "timeout": 30
       }
     ]
@@ -26,7 +26,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "\"node\" .claude/hooks/agy_adapter.mjs invoke",
+        "command": "\"node\" ../.claude/hooks/agy_adapter.mjs invoke",
         "timeout": 30
       }
     ]
@@ -35,9 +35,10 @@
     "Stop": [
       {
         "type": "command",
-        "command": "\"node\" .claude/hooks/agy_adapter.mjs stop",
+        "command": "\"node\" ../.claude/hooks/agy_adapter.mjs stop",
         "timeout": 90
       }
     ]
   }
 }
+
