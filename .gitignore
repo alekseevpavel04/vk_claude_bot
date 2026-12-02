@@ -20,3 +20,7 @@ venv/
 .idea/
 .DS_Store
 Thumbs.db
+# harness-kit
+runs/
+.claude/skills
+.harness-backup/
