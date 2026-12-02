@@ -14,7 +14,6 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +36,9 @@ from claude_agent_sdk import (
 )
 
 from . import agent_tools
-from .reports import clip, tool_result_text
 from .netcheck import url_problem
+from .reports import clip, tool_result_text
+from .runner import TurnResult
 
 log = logging.getLogger(__name__)
 
@@ -194,19 +194,7 @@ _TOOL_LABELS: dict[str, tuple[str, str | None]] = {
 }
 
 
-@dataclass
-class TurnResult:
-    text: str
-    session_id: str | None
-    is_error: bool
-    cost_usd: float | None
-    # Состояние лимитов подписки, если API его прислало по ходу запроса.
-    rate_limits: dict[str, RateLimitInfo] = field(default_factory=dict)
-    # Присланные файлы, которые агент так и не открыл инструментом Read.
-    unread_files: list[Path] = field(default_factory=list)
-    # Для отчёта /bug: вызовы инструментов по порядку и их ошибки.
-    steps: list[str] = field(default_factory=list)
-    tool_errors: list[tuple[str, str]] = field(default_factory=list)
+# TurnResult импортирован из .runner и остается доступен как claude_runner.TurnResult.
 
 
 def describe_tool(block: ToolUseBlock) -> str | None:

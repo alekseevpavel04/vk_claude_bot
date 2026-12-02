@@ -23,16 +23,18 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import unquote, urljoin, urlparse
 
 import aiohttp
-from claude_agent_sdk import create_sdk_mcp_server, tool
 
 from . import browser, documents, formatting, images, vivino, wildberries
 from .netcheck import url_problem
@@ -52,6 +54,20 @@ TOOL_NAMES = (
     "pdf_page",
 )
 FULL_TOOL_NAMES = tuple(f"mcp__{SERVER_NAME}__{name}" for name in TOOL_NAMES)
+
+# В Antigravity дополнительно даем легкий web_fetch (встроенного WebFetch там нет).
+AGY_TOOL_NAMES = TOOL_NAMES + ("web_fetch",)
+AGY_FULL_TOOL_NAMES = tuple(f"mcp_{SERVER_NAME}_{name}" for name in AGY_TOOL_NAMES)
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """Описание одного инструмента, не привязанное к конкретному SDK."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
 # Сколько текста страницы отдавать агенту. Больше — раздутый контекст на каждом
 # следующем ходу разговора, а подробности всегда можно снять экраном.
@@ -160,16 +176,74 @@ def _name_from_url(url: str, fallback: str) -> str:
     return (tail or fallback)[:60]
 
 
-def build_server(context: ToolContext) -> Any:
-    """Собирает MCP-сервер, привязанный к этому разговору.
+class _HtmlTextExtractor(HTMLParser):
+    """Извлекает заголовок и читаемый текст из HTML без внешних библиотек."""
 
-    Сервер создаётся на каждый ход: в нём зашит peer_id, и «отправь фото» обязано
+    _SKIP = frozenset({"script", "style", "noscript", "svg", "template"})
+    _BLOCK = frozenset({"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        low = tag.lower()
+        if low in self._SKIP:
+            self._skip_depth += 1
+        elif low == "title":
+            self._in_title = True
+        elif low in self._BLOCK and self._skip_depth == 0:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        low = tag.lower()
+        if low in self._SKIP and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif low == "title":
+            self._in_title = False
+        elif low in self._BLOCK and self._skip_depth == 0:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+        else:
+            self.parts.append(data)
+
+
+def _extract_html_text(raw: str) -> tuple[str, str]:
+    parser = _HtmlTextExtractor()
+    parser.feed(raw)
+    parser.close()
+    title = re.sub(r"\s+", " ", html.unescape("".join(parser.title_parts))).strip()
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in "".join(parser.parts).splitlines()]
+    text = "\n".join(line for line in lines if line)
+    return title, text
+
+
+def build_tool_specs(context: ToolContext, *, include_web_fetch: bool = False) -> list[ToolSpec]:
+    """Собирает список спецификаций инструментов, привязанных к этому разговору.
+
+    Список создается на каждый ход: в нем зашит peer_id, и «отправь фото» обязано
     уходить именно тому, кто спрашивал, а не тому, кто спросил последним.
     """
+    specs: list[ToolSpec] = []
+
+    def register(name: str, description: str, input_schema: dict[str, Any]):
+        def decorator(fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]):
+            specs.append(ToolSpec(name=name, description=description, input_schema=input_schema, handler=fn))
+            return fn
+
+        return decorator
 
     # --- вино ------------------------------------------------------------
 
-    @tool(
+    @register(
         "wine_search",
         "Рейтинги вин на Vivino. Принимает СРАЗУ СПИСОК названий — если на фото "
         "полка или несколько бутылок, передай все названия одним вызовом, а не по "
@@ -222,7 +296,7 @@ def build_server(context: ToolContext) -> Any:
 
     # --- страницы --------------------------------------------------------
 
-    @tool(
+    @register(
         "page_read",
         "Открыть страницу настоящим браузером (с JavaScript) и получить её текст, "
         "список картинок и ссылок. Бери его, когда WebFetch не открыл страницу или "
@@ -230,7 +304,7 @@ def build_server(context: ToolContext) -> Any:
         "(чтобы потом отправить их человеку) или когда на сайте нужно найти, куда "
         "нажимать дальше. Страницы выдачи поисковиков (google.com/search, "
         "yandex.ru/search) открывать бесполезно — они закрыты от автоматики, для "
-        "поиска есть WebSearch. Часть сайтов может не пустить браузер вовсе: тогда "
+        "поиска есть поиск в интернете. Часть сайтов может не пустить браузер вовсе: тогда "
         "так и скажи человеку, не пересказывая заглушку. Через actions можно "
         "действовать на странице: искать по сайту, открыть вкладку «Состав» или "
         "«Характеристики», нажать «Показать ещё».",
@@ -294,10 +368,10 @@ def build_server(context: ToolContext) -> Any:
             )
         return _ok("\n\n".join(lines))
 
-    @tool(
+    @register(
         "page_screenshot",
         "Снять страницу браузером и посмотреть на неё глазами. Возвращает пути к "
-        "картинкам-снимкам: открой их инструментом Read — и увидишь страницу так, "
+        "картинкам-снимкам: открой их инструментом чтения файла — и увидишь страницу так, "
         "как её видит человек. Нужен, когда важно, КАК выглядит: товар, фотография, "
         "график, карта, вёрстка, — и когда текстом страница не даётся. Если нужен "
         "просто текст со страницы, бери page_read: он быстрее, дешевле и отдаёт "
@@ -371,7 +445,7 @@ def build_server(context: ToolContext) -> Any:
             return _fail("Снимок не получился.")
         lines = [_page_header(page)]
         lines.append(
-            "Снимки экрана (прочитай их инструментом Read, чтобы посмотреть):\n"
+            "Снимки экрана (прочитай их инструментом чтения файла, чтобы посмотреть):\n"
             + "\n".join(f"- {path}" for path in page.shots)
         )
         if page.page_height > page.shot_to:
@@ -387,10 +461,10 @@ def build_server(context: ToolContext) -> Any:
 
     # --- файлы -----------------------------------------------------------
 
-    @tool(
+    @register(
         "save_image",
         "Скачать картинку по её адресу к себе, чтобы посмотреть на неё "
-        "инструментом Read или потом отправить человеку. Адрес картинки берётся "
+        "инструментом чтения файла или потом отправить человеку. Адрес картинки берётся "
         "из page_read.",
         {
             "type": "object",
@@ -409,10 +483,10 @@ def build_server(context: ToolContext) -> Any:
         await _cleanup(context)
         return _ok(
             f"Картинка сохранена: {path} ({size // 1024} КБ). "
-            "Посмотреть — Read по этому пути, отправить человеку — send_photo с тем же путём."
+            "Посмотреть — инструментом чтения файла по этому пути, отправить человеку — send_photo с тем же путём."
         )
 
-    @tool(
+    @register(
         "send_photo",
         "Отправить человеку картинку прямо в переписку ВКонтакте. Источник — либо "
         "адрес картинки в интернете, либо путь к уже сохранённому файлу (снимок "
@@ -437,7 +511,7 @@ def build_server(context: ToolContext) -> Any:
     async def send_photo(args: dict[str, Any]) -> dict[str, Any]:
         return await _send(context, args, as_document=False)
 
-    @tool(
+    @register(
         "send_file",
         "Отправить человеку файл документом в переписку ВКонтакте: pdf, документ, "
         "таблицу, архив, картинку, которую ВК не принял фотографией. Источник — "
@@ -460,10 +534,10 @@ def build_server(context: ToolContext) -> Any:
     async def send_file(args: dict[str, Any]) -> dict[str, Any]:
         return await _send(context, args, as_document=True)
 
-    @tool(
+    @register(
         "pdf_page",
         "Сделать картинку одной страницы PDF из папки вложений (присланного или "
-        "скачанного). Чтобы посмотреть на страницу глазами — Read по пути из "
+        "скачанного). Чтобы посмотреть на страницу глазами — открой файл по пути из "
         "ответа; чтобы прислать человеку («скинь скриншот первой страницы») — "
         "send_photo с тем же путём.",
         {
@@ -495,15 +569,76 @@ def build_server(context: ToolContext) -> Any:
             return _fail(f"Не получилось: {exc}.")
         await _cleanup(context)
         return _ok(
-            f"Страница {page} сохранена картинкой: {path}. Посмотреть — Read по этому "
+            f"Страница {page} сохранена картинкой: {path}. Посмотреть — открыть по этому "
             "пути, прислать человеку — send_photo с тем же путём."
         )
 
-    return create_sdk_mcp_server(
-        name=SERVER_NAME,
-        version="1.0.0",
-        tools=[wine_search, page_read, page_screenshot, save_image, send_photo, send_file, pdf_page],
-    )
+    if include_web_fetch:
+        @register(
+            "web_fetch",
+            "Быстро скачать текстовое содержимое веб-страницы по HTTP без запуска браузера. "
+            "Используй первым для статей, документации и обычных страниц; если страница "
+            "требует JavaScript или вернула пустоту/ошибку — бери page_read или page_screenshot.",
+            {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Полный адрес страницы (http или https)."},
+                },
+                "required": ["url"],
+            },
+        )
+        async def web_fetch(args: dict[str, Any]) -> dict[str, Any]:
+            url = str(args.get("url") or "").strip()
+            problem = await url_problem(url)
+            if problem:
+                return _fail(problem)
+            special = await _special_site(context, url)
+            if special is not None:
+                return special
+            try:
+                async with await _get_checked(context, url) as response:
+                    status = response.status
+                    final_url = str(response.url)
+                    content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    raw = await response.content.read(1_500_000)
+                    charset = response.charset or "utf-8"
+            except _DownloadError as exc:
+                return _fail(str(exc))
+            except asyncio.TimeoutError:
+                return _fail("Страница не ответила за отведённое время.")
+            except aiohttp.ClientError as exc:
+                return _fail(f"Не удалось открыть страницу: {exc}")
+
+            if status >= 400:
+                return _fail(
+                    f"Сервер ответил кодом {status} ({final_url}). "
+                    "Если это защита от простых запросов, попробуй page_read."
+                )
+            decoded = raw.decode(charset, errors="replace")
+            if "html" in content_type or not content_type:
+                title, text = _extract_html_text(decoded)
+                head = f"Страница: {title or 'без заголовка'}\nАдрес: {final_url}"
+            else:
+                head = f"Адрес: {final_url} ({content_type})"
+                text = decoded.strip()
+            if not text:
+                return _ok(
+                    f"{head}\n\nТекста нет — возможно, содержимое рисует JavaScript. Попробуй page_read."
+                )
+            clipped = text[:PAGE_TEXT_LIMIT]
+            suffix = "\n(текст обрезан)" if len(text) > len(clipped) else ""
+            return _ok(f"{head}\n\n{clipped}{suffix}")
+
+    return specs
+
+
+def build_server(context: ToolContext) -> Any:
+    """Собирает внутрипроцессный MCP-сервер для Claude Agent SDK."""
+    from claude_agent_sdk import create_sdk_mcp_server, tool
+
+    specs = build_tool_specs(context, include_web_fetch=False)
+    wrapped = [tool(spec.name, spec.description, spec.input_schema)(spec.handler) for spec in specs]
+    return create_sdk_mcp_server(name=SERVER_NAME, version="1.0.0", tools=wrapped)
 
 
 async def _special_site(context: ToolContext, url: str) -> dict[str, Any] | None:
