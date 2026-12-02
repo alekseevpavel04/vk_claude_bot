@@ -1,36 +1,27 @@
-# Всё окружение бота живёт внутри образа: свой Node, свой Python, свой Claude
-# Code. На VPS ничего не ставится, кроме самого Docker, поэтому соседние
-# проекты бот не задевает.
+# Всё окружение бота живёт внутри образа: свой Node, свой Python, Claude Code и
+# Antigravity CLI (`agy`). На VPS ничего не ставится, кроме самого Docker, поэтому
+# соседние сервисы (в том числе VPN xray) бот не задевает.
 FROM node:22-bookworm-slim
 
-# Версия CLI зафиксирована: иначе очередная пересборка молча привозит новую,
-# и если в ней что-то изменилось, ломается уже работавший бот.
-# Обновлять осознанно: поменять число здесь и прогнать deploy.sh update.
-#
-# Но бот запускает не этот CLI, а тот, что лежит внутри колеса
-# claude-agent-sdk (_bundled): SDK ищет сначала его. Поэтому новую модель,
-# которую старый CLI не знает, приносит обновление claude-agent-sdk в
-# requirements.txt, а это число держим равным версии, вшитой в SDK.
+# Версия Claude Code CLI зафиксирована (совпадает с версией вшитой в claude-agent-sdk).
 ARG CLAUDE_CODE_VERSION=2.1.294
 
-# Claude Code CLI — Python SDK запускает его подпроцессом.
-# git нужен самому CLI для части операций; ca-certificates — для HTTPS.
-#
-# chromium — это «глаза» бота: bot/browser.py открывает им страницы и снимает
-# экран. Берём системный пакет Debian, а не сборку Playwright: та тянет за собой
-# node-драйвер и полгигабайта своего браузера, а нам нужен один бинарник.
-# Шрифты обязательны: без них вместо текста на снимке будут пустые квадраты.
-#
-# poppler-utils — pdftoppm и pdfinfo. Без него Read не рисует страницы PDF
-# («pdftoppm is not installed»), и на него же опирается pdf_page.
+# Системные пакеты:
+# - python3, python3-venv, ca-certificates, git, curl — база и установка agy;
+# - chromium и шрифты — «глаза» бота (bot/browser.py по CDP без Playwright);
+# - poppler-utils — pdftoppm/pdfinfo для PDF;
+# - dbus, gnome-keyring, libsecret-1-0 — хранилище OAuth-токена agy в headless Linux.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3 python3-venv ca-certificates git \
+        python3 python3-venv ca-certificates git curl \
         chromium fonts-liberation fonts-dejavu-core fonts-noto-color-emoji \
         poppler-utils \
+        dbus gnome-keyring libsecret-1-0 \
     && rm -rf /var/lib/apt/lists/* \
     && npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
-    && npm cache clean --force
+    && npm cache clean --force \
+    && curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \
+    && rm -rf /root/.cache/antigravity
 
 WORKDIR /app
 
@@ -39,22 +30,25 @@ RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
     && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
 
-ENV PATH="/opt/venv/bin:${PATH}" \
+ENV PATH="/opt/venv/bin:/usr/local/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    CHROMIUM_PATH=/usr/bin/chromium
+    CHROMIUM_PATH=/usr/bin/chromium \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true
 
 COPY bot ./bot
 COPY scripts ./scripts
 
 # Работаем не от root. uid фиксирован: deploy.sh отдаёт ему права на workspace
-# на стороне хоста, иначе в примонтированную папку не записать.
-# .claude создаём заранее и отдаём боту: иначе Docker создаст её при монтировании
-# от root, и CLI не сможет писать транскрипты сессий.
+# и домашнюю папку на стороне хоста. Приводим переводы строк shell-скриптов к LF
+# на случай сборки с Windows.
 RUN useradd --create-home --uid 10001 bot \
-    && mkdir -p /app/workspace /home/bot/.claude \
+    && mkdir -p /app/workspace /home/bot/.claude /home/bot/.gemini/antigravity-cli /home/bot/.local/share/keyrings \
+    && sed -i 's/\r$//' /app/scripts/entrypoint.sh /app/scripts/agy_login.sh \
+    && chmod +x /app/scripts/entrypoint.sh /app/scripts/agy_login.sh \
     && chown -R bot:bot /app /home/bot
 
 USER bot
 
+ENTRYPOINT ["/app/scripts/entrypoint.sh"]
 CMD ["python", "-m", "bot.main"]
