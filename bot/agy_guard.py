@@ -30,11 +30,24 @@ sys.path = [p for p in sys.path if Path(p or ".").resolve() != _SCRIPT_DIR]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from bot.agent_tools import AGY_TOOL_NAMES, SERVER_NAME  # noqa: E402
 from bot.netcheck import url_problem  # noqa: E402
 
+# Хук держим на чистом stdlib (без импорта agent_tools/aiohttp), чтобы он
+# запускался мгновенно, ел минимум памяти и не зависел от пакетов venv.
+SERVER_NAME = "bot"
 MEDIA_SUBDIR = "media"
-_ALLOWED_BOT_TOOLS = frozenset(AGY_TOOL_NAMES)
+_ALLOWED_BOT_TOOLS = frozenset(
+    {
+        "wine_search",
+        "page_read",
+        "page_screenshot",
+        "save_image",
+        "send_photo",
+        "send_file",
+        "pdf_page",
+        "web_fetch",
+    }
+)
 _URL_BOT_TOOLS = frozenset({"page_read", "page_screenshot", "save_image", "web_fetch"})
 _SEND_BOT_TOOLS = frozenset({"send_photo", "send_file"})
 

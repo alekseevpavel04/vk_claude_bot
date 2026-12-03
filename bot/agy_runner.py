@@ -253,7 +253,9 @@ def _prepare_workspace_agents(
     _write_atomic(agents_dir / "agents" / AGENT_NAME / "agent.md", agent_md)
 
     # 2) PreToolUse хук-охранник с абсолютными путями (не зависит от cwd хука).
-    py_exe = Path(sys.executable).resolve().as_posix()
+    # Важно НЕ звать .resolve() на sys.executable: в Linux /opt/venv/bin/python это
+    # симлинк на /usr/bin/python3.11, и .resolve() выбивает интерпретатор из venv.
+    py_exe = Path(sys.executable).as_posix()
     guard_cmd = f'"{py_exe}" "{guard_script.as_posix()}" --workspace "{workspace.as_posix()}"'
     hooks_cfg = {
         "vk-bot-guard": {

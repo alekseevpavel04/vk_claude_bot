@@ -19,6 +19,13 @@
 
 set -euo pipefail
 
+# При запуске из PowerShell через bash.exe в PATH впереди оказывается системный
+# Windows System32/OpenSSH/ssh.exe, который рвёт бинарный stdin-пайп tar|ssh
+# с «Connection reset by peer». Ставим /usr/bin Git Bash первым.
+if [[ -x "/usr/bin/ssh" && -x "/usr/bin/tar" ]]; then
+    export PATH="/usr/bin:/mingw64/bin:$PATH"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 CONFIG="$SCRIPT_DIR/deploy.env"
@@ -52,9 +59,12 @@ VPS_USER="${VPS_USER:-root}"
 VPS_PORT="${VPS_PORT:-22}"
 REMOTE_DIR="${REMOTE_DIR:-/opt/vk_claude_bot}"
 
-SSH_OPTS=(-p "$VPS_PORT" -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new)
+SSH_OPTS=(-p "$VPS_PORT" -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
 if [[ -n "${SSH_KEY:-}" ]]; then
     SSH_OPTS+=(-i "${SSH_KEY/#\~/$HOME}")
+fi
+if [[ -n "${SSH_JUMP:-}" ]]; then
+    SSH_OPTS+=(-J "$SSH_JUMP")
 fi
 
 # Не-root пользователю нужен sudo для Docker и записи в /opt.
@@ -111,11 +121,40 @@ ensure_docker() {
     remote "curl -fsSL https://get.docker.com | ${SUDO}sh"
 }
 
+upload_file_chunked() {
+    # Передает файл последовательными кусками по 1500 байт с проверкой SHA256.
+    # На каналах с ТСПУ-порогом ~2-4 КБ на одно SSH-соединение это гарантированно
+    # проходит даже без SSH_JUMP.
+    local local_file="$1" remote_file="$2" mode="${3:-644}"
+    local expected actual chunk_dir part total idx=0
+    expected=$(sha256sum "$local_file" | awk '{print $1}')
+    chunk_dir=$(mktemp -d)
+    split -b 1500 -d -a 4 "$local_file" "$chunk_dir/p_"
+    total=$(ls -1 "$chunk_dir"/p_* | wc -l | tr -d ' ')
+    remote "${SUDO}rm -f '$remote_file' && umask 077 && ${SUDO}touch '$remote_file' && ${SUDO}chmod '$mode' '$remote_file'"
+
+    for part in "$chunk_dir"/p_*; do
+        idx=$((idx + 1))
+        printf '\r  передано %d/%d частей (по 1.5 КБ)...' "$idx" "$total"
+        remote_in "${SUDO}tee -a '$remote_file' >/dev/null" < "$part" 2>/dev/null \
+            || remote_in "${SUDO}tee -a '$remote_file' >/dev/null" < "$part" 2>/dev/null \
+            || remote_in "${SUDO}tee -a '$remote_file' >/dev/null" < "$part" \
+            || { rm -rf "$chunk_dir"; die "не удалось передать часть $idx/$total"; }
+    done
+    printf '\n'
+    rm -rf "$chunk_dir"
+
+    actual=$(remote "${SUDO}sha256sum '$remote_file' | awk '{print \$1}'")
+    [[ "$actual" == "$expected" ]] || die "контрольная сумма не совпала ($actual != $expected)"
+}
+
 sync_code() {
     step "Заливаю код в $REMOTE_DIR"
     remote "${SUDO}mkdir -p '$REMOTE_DIR'"
 
-    tar -czf - -C "$PROJECT_DIR" \
+    local tmp_tar remote_tar="/tmp/vk_claude_bot_sync.tar.gz"
+    tmp_tar=$(mktemp)
+    tar -czf "$tmp_tar" -C "$PROJECT_DIR" \
         --exclude=.git \
         --exclude=.venv \
         --exclude=venv \
@@ -125,18 +164,32 @@ sync_code() {
         --exclude=.harness-backup \
         --exclude=.claude \
         --exclude=.agents \
+        --exclude=docs \
+        --exclude=kb \
+        --exclude=scripts/harness \
+        --exclude=AUDIT.md \
         --exclude=state.json \
         --exclude=.env \
         --exclude=deploy/deploy.env \
         --exclude=__pycache__ \
         --exclude='*.pyc' \
-        . | remote_in "${SUDO}tar -xzf - -C '$REMOTE_DIR'"
+        .
+    echo "  архив: $(du -h "$tmp_tar" | awk '{print $1}')"
+
+    if ! remote_in "${SUDO}tar -xzf - -C '$REMOTE_DIR'" < "$tmp_tar" 2>/dev/null; then
+        echo "  прямой поток не прошёл — передаю частями по 2 КБ"
+        upload_file_chunked "$tmp_tar" "$remote_tar" 600
+        remote "${SUDO}tar -xzf '$remote_tar' -C '$REMOTE_DIR' && ${SUDO}rm -f '$remote_tar'"
+    fi
+    rm -f "$tmp_tar"
 
     step "Заливаю .env (права 600)"
     # umask до создания файла: сначала tee, потом chmod оставлял бы .env с
     # токенами доступным всем на те доли секунды, что между ними.
-    remote_in "umask 077 && ${SUDO}tee '$REMOTE_DIR/.env' >/dev/null && ${SUDO}chmod 600 '$REMOTE_DIR/.env'" \
-        < "$PROJECT_DIR/.env"
+    if ! remote_in "umask 077 && ${SUDO}tee '$REMOTE_DIR/.env' >/dev/null && ${SUDO}chmod 600 '$REMOTE_DIR/.env'" \
+        < "$PROJECT_DIR/.env" 2>/dev/null; then
+        upload_file_chunked "$PROJECT_DIR/.env" "$REMOTE_DIR/.env" 600
+    fi
 
     migrate_claude_home
 
@@ -145,6 +198,31 @@ sync_code() {
     remote "${SUDO}mkdir -p '$REMOTE_DIR/workspace' '$REMOTE_DIR/claude-home' \
         && ${SUDO}chown -R $CONTAINER_UID:$CONTAINER_UID '$REMOTE_DIR/workspace' '$REMOTE_DIR/claude-home'"
     echo "код на месте"
+}
+
+compose_build_up() {
+    # Сборка запускается в фоне на сервере и опрашивается короткими SSH-запросами:
+    # прямой вывод `docker compose build` превышает порог канала и рвёт сессию.
+    local log_file="/tmp/vk_claude_bot_build.log" rc_file="/tmp/vk_claude_bot_build.rc"
+    remote "rm -f '$log_file' '$rc_file' && nohup sh -c \"cd '$REMOTE_DIR' && ${SUDO}docker compose up -d --build --force-recreate > '$log_file' 2>&1; echo \\\$? > '$rc_file'\" </dev/null >/dev/null 2>&1 &"
+    local prev="" line rc=""
+    while true; do
+        sleep 5
+        rc=$(remote "cat '$rc_file' 2>/dev/null || true" | tr -d '[:space:]')
+        line=$(remote "tail -n 1 '$log_file' 2>/dev/null | cut -c1-160 || true" | tr -d '\r')
+        if [[ -n "$line" && "$line" != "$prev" ]]; then
+            echo "  $line"
+            prev="$line"
+        fi
+        if [[ -n "$rc" ]]; then
+            break
+        fi
+    done
+    if [[ "$rc" != "0" ]]; then
+        remote "tail -n 20 '$log_file' 2>/dev/null | cut -c1-160 || true" >&2
+        die "сборка/запуск контейнера завершились с кодом $rc"
+    fi
+    remote "rm -f '$log_file' '$rc_file'"
 }
 
 migrate_claude_home() {
@@ -196,7 +274,7 @@ cmd_install() {
     clear_kill_flag
     # --force-recreate обязателен: без него compose иногда оставляет старый
     # контейнер на новом образе, и деплой рапортует об успехе, не применив код.
-    compose "up -d --build --force-recreate"
+    compose_build_up
     tidy_docker
     cmd_status
     printf '\nГотово. Живой лог: ./deploy/deploy.sh logs\n'
@@ -209,7 +287,7 @@ cmd_update() {
     step "Пересобираю и перезапускаю"
     # --force-recreate обязателен: без него compose иногда оставляет старый
     # контейнер на новом образе, и деплой рапортует об успехе, не применив код.
-    compose "up -d --build --force-recreate"
+    compose_build_up
     tidy_docker
     cmd_status
 }
