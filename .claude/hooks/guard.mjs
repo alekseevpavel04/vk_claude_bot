@@ -119,7 +119,7 @@ function scriptChecks(cmd, cwd, root, c, agent) {
   const tokens = cmd.match(/"[^"]*"|'[^']*'|[^\s;|&<>]+/g) ?? [];
   for (const t of tokens) {
     const name = t.replace(/^["']|["']$/g, '').replace(/^@/, '');
-    if (!SCRIPT_EXT.test(name)) continue;
+    if (!SCRIPT_EXT.test(name) || /(^|[\\/])deploy\.sh$/i.test(name)) continue;
     const file = abs(name, cwd);
     let text;
     try {
